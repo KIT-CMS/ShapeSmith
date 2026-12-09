@@ -91,6 +91,28 @@ def test_read_ntuple_joins_friends(dataset):
     assert {"m_vis", "score", "fake_factor", "genWeight"} <= branches
 
 
+def test_remote_files_are_read_with_the_xrootd_source_of_uproot(dataset, monkeypatch):
+    """root:// files: uproot's own XRootD source (fsspec-xrootd closes cached handles under long vector reads), vector
+    reads of at most XROOTD_MAX_VECTOR ranges (dCache refuses larger ones) and XROOTD_TIMEOUT per request (30 s
+    expire); local files without these options. read_ntuple opens every file with them."""
+    import uproot
+
+    from shapesmith import ntuples
+
+    remote = ntuples.open_options("root://server.example//store/a.root")
+    assert remote == {"handler": ntuples.XRootDSource, "timeout": ntuples.XROOTD_TIMEOUT, "max_num_elements": ntuples.XROOTD_MAX_VECTOR}
+    assert issubclass(ntuples.XRootDSource, uproot.source.xrootd.XRootDSource)
+    assert ntuples.XROOTD_TIMEOUT >= 600 and ntuples.XROOTD_MAX_VECTOR <= 256 and ntuples.open_options("/ceph/a.root") == {}
+    info, root = dataset
+    ntuple = discover(_config(root), "2018", "ZTT_1", "mt", "mc")[0]
+    opened = []
+    original = uproot.open
+    monkeypatch.setattr(ntuples, "open_options", lambda path: opened.append(path) or {})
+    monkeypatch.setattr(ntuples.uproot, "open", lambda path, **options: original(path, **options))
+    read_ntuple(ntuple, {"m_vis", "score"})
+    assert opened == [*ntuple.friends, ntuple.path]
+
+
 def test_missing_columns_are_listed(dataset):
     info, root = dataset
     ntuple = discover(_config(root), "2018", "ZTT_1", "mt", "mc")[0]
@@ -130,3 +152,31 @@ def test_missing_columns_error_is_picklable():
     error = MissingColumnsError(["b", "a"], "/x.root")
     back = pickle.loads(pickle.dumps(error))
     assert back.missing == ["a", "b"] and back.path == "/x.root" and str(back) == str(error)
+
+
+def test_a_tree_is_read_a_few_branches_at_a_time(dataset, monkeypatch):
+    """Thousands of branches in one uproot read put thousands of XRootD vector reads in flight at once; read_ntuple
+    reads READ_BRANCHES at a time and gives the same frame."""
+    from shapesmith import ntuples
+
+    info, root = dataset
+    ntuple = discover(_config(root), "2018", "ZTT_1", "mt", "mc")[0]
+    whole, _, _ = read_ntuple(ntuple, {"m_vis", "score", "event", "genWeight"})
+    monkeypatch.setattr(ntuples, "READ_BRANCHES", 1)
+    batched, _, _ = read_ntuple(ntuple, {"m_vis", "score", "event", "genWeight"})
+    assert batched.sort_index(axis=1).equals(whole.sort_index(axis=1)) and ntuples.READ_BRANCHES == 1
+
+
+
+def test_the_xrootd_source_sends_no_vector_read_without_ranges(monkeypatch):
+    """uproot reads a tree without entries with vector reads of no ranges, which XRootD answers by closing the file;
+    the source of read_ntuple returns no chunks for them and passes every other read on."""
+    import uproot
+
+    from shapesmith import ntuples
+
+    calls = []
+    monkeypatch.setattr(uproot.source.xrootd.XRootDSource, "chunks", lambda self, ranges, notifications: calls.append(ranges) or ["chunk"])
+    source = object.__new__(ntuples.XRootDSource)  # no file is opened
+    assert source.chunks([], notifications=None) == [] and calls == []
+    assert source.chunks([(0, 10)], notifications=None) == ["chunk"] and calls == [[(0, 10)]]
