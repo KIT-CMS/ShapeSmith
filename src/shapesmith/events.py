@@ -17,7 +17,7 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 import numpy as np
 import pandas as pd
@@ -25,7 +25,7 @@ import pandas as pd
 from shapesmith.config import RunConfig
 from shapesmith.expressions import columns_of, mask, product, shift
 from shapesmith.model import NOMINAL, Analysis, Channel, ColumnVariation, Process, Region, Variation, WeightVariation
-from shapesmith.store import SKIM_COLUMNS, read_skims, repeated_events, schema
+from shapesmith.store import SKIM_COLUMNS, iter_skims, read_skims, repeated_events, schema
 
 logger = logging.getLogger(__name__)
 UNIQUE_KINDS = ("data", "embedding")  # the sample kinds read without repeated events (Analysis.event_key)
@@ -83,6 +83,12 @@ def read_events(config: RunConfig, analysis: Analysis, channel: Channel, nicks: 
     """The skim rows of the nicks (store.read_skims), the data and embedding samples without their repeated events."""
     nicks = list(nicks)
     return read_skims(config.skim_dir, channel.name, nicks, columns, analysis.event_key, unique_nicks(analysis, channel, nicks))
+
+
+def iter_events(config: RunConfig, analysis: Analysis, channel: Channel, nicks: Iterable[str], columns: Iterable[str] | None, rows: int | None = None) -> Iterator[pd.DataFrame]:
+    """The rows of read_events in pieces of at most `rows` skim rows (store.iter_skims)."""
+    nicks = list(nicks)
+    return iter_skims(config.skim_dir, channel.name, nicks, columns, analysis.event_key, unique_nicks(analysis, channel, nicks), rows)
 
 
 def repeated_record(config: RunConfig, analysis: Analysis, channels: Iterable[str]) -> dict:

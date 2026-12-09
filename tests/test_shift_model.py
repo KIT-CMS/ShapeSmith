@@ -404,3 +404,65 @@ def test_validate_checks_quadrature_sums():
     # its Up/Down pair can be written as an lnN of the yield ratios, like that of any estimator
     with_lnn = _with_channel(analysis, variations=variations, estimators=(*channel.estimators, QuadratureSum("pdf", ("1", "2"))))
     validate(dataclasses.replace(with_lnn, lnn_variations=("pdf",)))
+
+
+def test_a_booking_read_in_batches_of_columns_gives_the_same_histograms(config, monkeypatch):
+    """hist reads the skims of a booking in batches of fills whose columns stay within FILL_COLUMNS (a booking with
+    every CROWN shift reads thousands of columns): any batch size gives the histograms of one read."""
+    from shapesmith import fill
+
+    analysis = build_embedding()
+    run_skim(config, analysis)
+    whole = run_hist(config, analysis, ["mt"], True, None, True, None, config.output_dir / "whole.root")
+    reads = []
+    original = fill.iter_events
+    monkeypatch.setattr(fill, "iter_events", lambda *args: reads.append(set(args[-2])) or original(*args))
+    monkeypatch.setattr(fill, "FILL_COLUMNS", 3)
+    batched = run_hist(config, analysis, ["mt"], True, None, True, None, config.output_dir / "batched.root")
+    assert batched.keys() == whole.keys() and any(key.variation in TES for key in whole)
+    for key, histogram in whole.items():
+        np.testing.assert_allclose(batched[key].values, histogram.values, rtol=1e-12, err_msg=str(key))
+        np.testing.assert_allclose(batched[key].variances, histogram.variances, rtol=1e-12, err_msg=str(key))
+    bookings_ = len({key.process for key in whole})
+    assert len(reads) > bookings_  # more reads than bookings: the batches
+
+
+def test_a_booking_read_in_pieces_of_rows_gives_the_same_histograms(config, monkeypatch):
+    """hist reads the skims of a booking in pieces of at most FILL_ROWS rows (ttbar in mt: 3 M rows of ~430 columns per
+    read ran out of memory) and adds their histograms: any piece size gives the histograms of one read."""
+    from shapesmith import fill
+
+    analysis = build_embedding()
+    run_skim(config, analysis)
+    whole = run_hist(config, analysis, ["mt"], True, None, True, None, config.output_dir / "whole.root")
+    pieces = []
+    original = fill.iter_events
+
+    def counted(*args):
+        for frame in original(*args):
+            pieces.append(len(frame))
+            yield frame
+
+    monkeypatch.setattr(fill, "iter_events", counted)
+    monkeypatch.setattr(fill, "FILL_ROWS", 1)  # every skim file a piece of its own
+    pieced = run_hist(config, analysis, ["mt"], True, None, True, None, config.output_dir / "pieced.root")
+    assert pieced.keys() == whole.keys() and any(key.variation in TES for key in whole)
+    for key, histogram in whole.items():
+        np.testing.assert_allclose(pieced[key].values, histogram.values, rtol=1e-12, atol=1e-12, err_msg=str(key))
+        np.testing.assert_allclose(pieced[key].variances, histogram.variances, rtol=1e-12, atol=1e-12, err_msg=str(key))
+    files = len(list(config.skim_dir.glob("mt/*/*.parquet")))
+    bookings_ = len({key.process for key in whole})
+    assert len(pieces) > bookings_ and files > len({key.process for key in whole if key.process != "data"})
+
+
+def test_fill_batches_keep_the_order_and_the_column_limit():
+    from shapesmith.fill import Fill, fill_batches
+
+    def made(*columns):
+        return Fill("nominal", None, [f"{c} > 0" for c in columns], [], [])
+
+    fills = [made("a", "b"), made("a", "c"), made("d", "e", "f", "g"), made("a")]
+    batches = fill_batches(fills, limit=3)
+    assert [f for batch in batches for f in batch] == fills
+    assert [len(batch) for batch in batches] == [2, 1, 1]  # a, b, c | d, e, f, g alone (over the limit) | a
+    assert fill_batches(fills, limit=100) == [fills] and fill_batches([], limit=3) == []

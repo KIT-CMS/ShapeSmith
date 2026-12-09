@@ -10,7 +10,7 @@ import json
 import logging
 import os
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Iterator
 
 import numpy as np
 import pandas as pd
@@ -93,30 +93,56 @@ def _missing(dataset: ds.Dataset, columns: Iterable[str], skim_dir: Path, channe
 def read_skims(skim_dir: Path, channel: str, nicks: Iterable[str], columns: Iterable[str] | None, key: tuple[str, ...] = (), unique: Iterable[str] = ()) -> pd.DataFrame:
     """All skim rows of the given nicks in one DataFrame, in nick and file order (only `columns` if given). The nicks in
     `unique` keep only the first row of every value of the `key` columns (module docstring); without `key` none."""
-    frames = []
     nicks = list(nicks)
-    unique = set(unique) if key else set()
-    for nick in nicks:
-        dataset = ds.dataset([str(f) for f in _files(skim_dir, channel, nick)], format="parquet")
-        wanted = None if columns is None else list(dict.fromkeys(columns))
-        if nick in unique and wanted is not None:
-            wanted += [column for column in key if column not in wanted]
-        if wanted is not None:
-            _missing(dataset, wanted, skim_dir, channel, nick)
-        elif nick in unique:
-            _missing(dataset, key, skim_dir, channel, nick)
-        table = dataset.to_table(columns=wanted)
-        if nick in unique:
-            repeated = repeated_rows(table, key)
-            if repeated.any():
-                table = table.filter(pa.array(~repeated))
-                logger.debug(f"{channel}/{nick}: {int(repeated.sum())} of {len(repeated)} skim rows repeat the event ({', '.join(key)}) of an earlier row, dropped")
-            if columns is not None:
-                table = table.select([column for column in wanted if column in set(columns)])
-        frames.append(table.to_pandas())
+    frames = list(iter_skims(skim_dir, channel, nicks, columns, key, unique))
     frame = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     logger.debug(f"{channel}: {len(frame)} skim rows, {len(frame.columns)} columns of {len(nicks)} samples read")
     return frame
+
+
+def iter_skims(skim_dir: Path, channel: str, nicks: Iterable[str], columns: Iterable[str] | None, key: tuple[str, ...] = (), unique: Iterable[str] = (), rows: int | None = None) -> Iterator[pd.DataFrame]:
+    """The rows of read_skims in pieces, one DataFrame each: per nick, runs of consecutive skim files of together at most
+    `rows` rows (a file with more is a piece of its own; None: the whole nick in one piece). The repeated events of a
+    nick in `unique` are found over the whole nick (its `key` columns) before its pieces are read, so that the pieces
+    drop the rows read_skims drops."""
+    unique = set(unique) if key else set()
+    for nick in nicks:
+        files = _files(skim_dir, channel, nick)
+        dataset = ds.dataset([str(f) for f in files], format="parquet")
+        wanted = None if columns is None else list(dict.fromkeys(columns))
+        if wanted is not None:
+            _missing(dataset, wanted, skim_dir, channel, nick)
+        repeated = None
+        if nick in unique:
+            _missing(dataset, key, skim_dir, channel, nick)
+            repeated = repeated_rows(dataset.to_table(columns=list(key)), key)
+            if repeated.any():
+                logger.debug(f"{channel}/{nick}: {int(repeated.sum())} of {len(repeated)} skim rows repeat the event ({', '.join(key)}) of an earlier row, dropped")
+        start = 0
+        for piece in [files] if rows is None else _pieces(files, rows):
+            source = dataset if len(piece) == len(files) else ds.dataset([str(f) for f in piece], schema=dataset.schema, format="parquet")
+            table = source.to_table(columns=wanted)
+            if repeated is not None:
+                drop = repeated[start:start + table.num_rows]
+                start += table.num_rows
+                if drop.any():
+                    table = table.filter(pa.array(~drop))
+            yield table.to_pandas()
+
+
+def _pieces(files: list[Path], rows: int) -> list[list[Path]]:
+    """Runs of consecutive files of together at most `rows` rows (the parquet footers); a file with more alone."""
+    pieces: list[list[Path]] = []
+    count = 0
+    for f in files:
+        n = pq.read_metadata(f).num_rows
+        if pieces and count + n <= rows:
+            pieces[-1].append(f)
+            count += n
+        else:
+            pieces.append([f])
+            count = n
+    return pieces
 
 
 def repeated_events(skim_dir: Path, channel: str, nick: str, key: tuple[str, ...]) -> dict:

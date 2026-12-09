@@ -16,7 +16,7 @@ from shapesmith.histogram import INCLUSIVE, HistKey
 from shapesmith.ml_export import EVENTS, merge_eras, run_ml_export
 from shapesmith.model import Sample
 from shapesmith.skim import needed_columns
-from shapesmith.store import SkimMissingError, read_skims, repeated_events, repeated_rows
+from shapesmith.store import SkimMissingError, iter_skims, read_skims, repeated_events, repeated_rows
 from tests.mini_analysis import build
 
 KEY = ("run", "lumi", "event")
@@ -47,6 +47,21 @@ def test_a_unique_sample_keeps_the_first_row_of_every_event_in_file_order(hand_m
     assert read_skims(hand_made, "mt", ["DATA"], None)["x"].tolist() == [0, 1, 2, 10, 11, 12, 13]  # without a key: every row
     assert read_skims(hand_made, "mt", ["DATA"], None, (), {"DATA"})["x"].tolist() == [0, 1, 2, 10, 11, 12, 13]
     assert read_skims(hand_made, "mt", ["DATA"], None, ("event",), {"DATA"})["x"].tolist() == [0, 1, 2]  # (1, 2, 1) has event 1
+
+
+def test_the_pieces_of_the_samples_are_their_rows_in_file_order(hand_made):
+    """iter_skims gives the rows of read_skims in pieces of consecutive files of at most `rows` rows (a file with more
+    alone); a unique sample drops the rows that repeat an event of an earlier piece."""
+    def pieces(rows, columns=("x",)):
+        return [frame["x"].tolist() for frame in iter_skims(hand_made, "mt", ["DATA", "MC"], list(columns), KEY, {"DATA"}, rows)]
+
+    assert pieces(None) == pieces(7) == [[0, 1, 2, 11], [0, 1, 2, 10, 11, 12, 13]]  # one piece per sample
+    assert pieces(3) == pieces(4) == [[0, 1, 2], [11], [0, 1, 2], [10, 11, 12, 13]]  # one file per piece
+    assert pieces(1) == pieces(3)  # the files hold 3 and 4 rows: each a piece of its own
+    whole = read_skims(hand_made, "mt", ["DATA", "MC"], ["x"], KEY, {"DATA"})["x"].tolist()
+    assert [x for piece in pieces(3) for x in piece] == whole
+    assert [list(frame.columns) for frame in iter_skims(hand_made, "mt", ["DATA"], ["x", "event"], KEY, {"DATA"}, 3)] == [["x", "event"]] * 2
+    assert [len(frame) for frame in iter_skims(hand_made, "mt", ["DATA"], None, (), {"DATA"}, 3)] == [3, 4]  # without a key: every row
 
 
 def test_the_record_of_a_sample(hand_made):
