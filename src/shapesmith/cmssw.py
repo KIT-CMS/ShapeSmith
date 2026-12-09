@@ -32,6 +32,7 @@ def script(combine: CombineConfig, cwd: Path, commands: Sequence[str]) -> str:
     return "\n".join(
         [
             "set -e",
+            'ulimit -s "$(ulimit -H -s)"',  # ROOT writes deep RooFit graphs recursively: a Run-2 card overflowed 8 MB
             f"export SCRAM_ARCH={combine.scram_arch}",
             "source /cvmfs/cms.cern.ch/cmsset_default.sh",
             f"cd {combine.cmssw_dir}/src",
