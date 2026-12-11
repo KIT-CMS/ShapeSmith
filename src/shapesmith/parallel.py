@@ -4,6 +4,10 @@
 process can deadlock the children. With one worker everything runs in the calling process, which
 keeps tracebacks and debuggers usable (`--workers 1` / `workers: 1`). The workers log through the
 main process (logs.forwarding); the progress is logged about every tenth of the jobs.
+
+A worker that dies (a crash in C++, e.g. of the XRootD client under load: std::bad_alloc) breaks the pool and every
+job not finished in it; those run again in a new pool, up to MAX_POOL_RESTARTS times, then they are reported as
+failed.
 """
 from __future__ import annotations
 
@@ -11,6 +15,7 @@ import logging
 import multiprocessing
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from typing import Callable, Iterable, Iterator, TypeVar
 
 from shapesmith import logs
@@ -18,6 +23,8 @@ from shapesmith import logs
 T = TypeVar("T")
 
 logger = logging.getLogger(__name__)
+
+MAX_POOL_RESTARTS = 20
 
 
 def run_jobs(function: Callable[[tuple], T], jobs: Iterable[tuple], workers: int, label: str = "jobs") -> Iterator[tuple[tuple, T | None, Exception | None]]:
@@ -45,15 +52,29 @@ def run_jobs(function: Callable[[tuple], T], jobs: Iterable[tuple], workers: int
         return
     context = multiprocessing.get_context("spawn")
     logger.debug(f"{label}: {len(jobs)} jobs in {min(workers, len(jobs))} worker processes")
+    pending, restarts = jobs, 0
     with logs.forwarding(context) as (initializer, initargs):
-        with ProcessPoolExecutor(max_workers=min(workers, len(jobs)), mp_context=context, initializer=initializer, initargs=initargs) as pool:
-            futures = {pool.submit(function, job): job for job in jobs}
-            for future in as_completed(futures):
-                try:
-                    result = future.result()
-                except Exception as error:
+        while pending:
+            broken = []
+            with ProcessPoolExecutor(max_workers=min(workers, len(pending)), mp_context=context, initializer=initializer, initargs=initargs) as pool:
+                futures = {pool.submit(function, job): job for job in pending}
+                for future in as_completed(futures):
+                    try:
+                        result = future.result()
+                    except BrokenProcessPool as error:
+                        if restarts < MAX_POOL_RESTARTS:
+                            broken.append(futures[future])
+                            continue
+                        progress()
+                        yield futures[future], None, error
+                        continue
+                    except Exception as error:
+                        progress()
+                        yield futures[future], None, error
+                        continue
                     progress()
-                    yield futures[future], None, error
-                    continue
-                progress()
-                yield futures[future], result, None
+                    yield futures[future], result, None
+            if broken:
+                restarts += 1
+                logger.warning(f"{label}: a worker process died; {len(broken)} unfinished jobs run again in a new pool ({restarts}/{MAX_POOL_RESTARTS})")
+            pending = broken

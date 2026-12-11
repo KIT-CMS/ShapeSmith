@@ -23,9 +23,18 @@ def _limit_tree(path, quantiles, limits, r=None):
 def test_cmssw_script_sets_up_the_environment_before_the_commands():
     script = cmssw.script(CombineConfig(cmssw_dir="/cmssw/CMSSW_14_1_9"), Path("/cards/mt"), ["echo one", "echo two"])
     lines = script.splitlines()
-    assert lines[:2] == ["set -e", "export SCRAM_ARCH=el9_amd64_gcc12"]
+    assert lines[0] == "set -e" and "export SCRAM_ARCH=el9_amd64_gcc12" in lines
     assert "cd /cmssw/CMSSW_14_1_9/src" in lines and "eval $(scramv1 runtime -sh)" in lines
     assert lines[-3:] == ["cd /cards/mt", "echo one", "echo two"]
+
+
+def test_cmssw_script_raises_the_stack_limit_to_the_hard_limit():
+    # writing the workspace of a Run-2 card with the CROWN shifts recursed 81,000 frames deep in ROOT's streamer and
+    # overflowed the default 8 MB stack (text2workspace.py, exit code 139)
+    script = cmssw.script(CombineConfig(cmssw_dir="/cmssw/CMSSW_14_1_9"), Path("/cards/mt"), [])
+    line = next(line for line in script.splitlines() if line.startswith("ulimit -s"))
+    soft, hard = subprocess.run(["bash", "-c", f"ulimit -S -s 4096; {line}; ulimit -S -s; ulimit -H -s"], capture_output=True, text=True, check=True).stdout.split()
+    assert soft == hard
 
 
 def test_cmssw_commands_run_in_a_clean_environment(monkeypatch):

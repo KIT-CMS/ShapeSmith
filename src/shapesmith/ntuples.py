@@ -12,6 +12,39 @@ import uproot
 from shapesmith.config import NtupleConfig
 
 TREE = "ntuple"
+# How uproot reads root:// files (n-tuples with every CROWN shift: thousands of branches, up to 3 GB per file):
+# - its own XRootD source, not fsspec-xrootd (its default when installed), whose cache of file handles closes a handle
+#   while long vector reads on it are pending ("Failed to close file", "Operation expired");
+# - at most XROOTD_MAX_VECTOR ranges per vector read: dCache refuses larger ones ("Single readv transfer is too large");
+# - XROOTD_TIMEOUT seconds per request instead of 30, which a vector read at the ~20 MB/s of a dCache stream exceeds;
+# - no vector read without ranges (see XRootDSource).
+XROOTD_TIMEOUT = 900.0
+XROOTD_MAX_VECTOR = 64
+# branches per read of a tree: uproot submits the vector reads of all baskets of one read at once; thousands in flight
+# (an n-tuple with every shift: ~4900 branches of ~40 baskets) crash the XRootD client of busy workers (std::bad_alloc,
+# std::length_error in its callbacks), a few hundred at a time do not
+READ_BRANCHES = 256
+
+
+class XRootDSource(uproot.source.xrootd.XRootDSource):
+    """uproot's XRootD source without vector reads that have no ranges.
+
+    uproot reads the baskets of a tree without entries with a vector read of no ranges; XRootD answers it by closing
+    the file (asynchronously), and the next read fails with "I/O operation on closed file" (v8 S1 skim 2018: em of
+    WWTo4Q, file 6, a tree without entries of ~4300 branches read in 17 batches).
+    """
+
+    def chunks(self, ranges, notifications):
+        if not ranges:
+            return []
+        return super().chunks(ranges, notifications)
+
+
+def open_options(path: str) -> dict:
+    """The options of uproot.open for a file: those of XRootD for a root:// URL, none for a local file."""
+    if not path.startswith("root://"):
+        return {}
+    return {"handler": XRootDSource, "timeout": XROOTD_TIMEOUT, "max_num_elements": XROOTD_MAX_VECTOR}
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +127,14 @@ def discover(ntuples: NtupleConfig, era: str, nick: str, channel: str, kind: str
     ]
 
 
+def _arrays(tree, names: list[str]) -> dict:
+    """The branches `names` of a tree as numpy arrays, read READ_BRANCHES at a time."""
+    result = {}
+    for start in range(0, len(names), READ_BRANCHES):
+        result.update(tree.arrays(names[start:start + READ_BRANCHES], library="np"))
+    return {name: result[name] for name in names}
+
+
 def read_ntuple(ntuple: NtupleFile, columns: set[str], optional: set[str] = frozenset()) -> tuple[pd.DataFrame, dict, set[str]]:
     """The requested columns of one ntuple (+ friends), the CROWN metadata of the main file and the names of all
     branches, opening every file once (remote opens cost seconds).
@@ -103,7 +144,7 @@ def read_ntuple(ntuple: NtupleFile, columns: set[str], optional: set[str] = froz
     returned empty.
     """
     paths = (*ntuple.friends, ntuple.path)  # main file last so that it overrides friends
-    handles = [uproot.open(path) for path in paths]
+    handles = [uproot.open(path, **open_options(path)) for path in paths]
     try:
         sources: dict[str, int] = {}
         for index, handle in enumerate(handles):
@@ -115,7 +156,7 @@ def read_ntuple(ntuple: NtupleFile, columns: set[str], optional: set[str] = froz
         by_handle: dict[int, list[str]] = {}
         for column in sorted(set(columns) & set(sources)):
             by_handle.setdefault(sources[column], []).append(column)
-        frames = [pd.DataFrame(handles[index][TREE].arrays(names, library="np")) for index, names in by_handle.items()]
+        frames = [pd.DataFrame(_arrays(handles[index][TREE], names)) for index, names in by_handle.items()]
         if absent:
             frames.append(pd.DataFrame({name: pd.Series(dtype="float32") for name in sorted(absent)}))
         main = handles[-1]

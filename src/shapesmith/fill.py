@@ -4,7 +4,8 @@ Bookings: the signal in the nominal region, auxiliary processes in the nominal r
 other process in the nominal region and the regions the estimators read and write (or the explicitly requested
 regions). A variation is filled for the processes whose sample kind it applies to, in its regions; a column variation
 only where it changes an expression of the histogram (elsewhere it equals the nominal, and consumers fall back to
-that).
+that). A variation without regions (`regions=()`, a declared-only CROWN shift) is never filled, so no datacard line
+comes of it.
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ import numpy as np
 from shapesmith import logs
 from shapesmith.binning import RECORD, resolve, write_record
 from shapesmith.config import RunConfig
-from shapesmith.events import REPEATED, event_weights, lumi, read_events, repeated_record, select, write_repeated
+from shapesmith.events import REPEATED, event_weights, iter_events, lumi, repeated_record, select, write_repeated
 from shapesmith.expressions import columns_of, evaluate, mask, shift
 from shapesmith.histogram import INCLUSIVE, NOMINAL_VARIATION, HistKey, Histogram, HistogramSet, raw_variable
 from shapesmith.model import ABCD, NOMINAL, Analysis, Channel, ColumnVariation, DataMinus, EqualData, Process, ScoreBinning, Variable, Variation, applies
@@ -129,8 +130,39 @@ def plan_booking(channel: Channel, booking: Booking, targets_: list[Target], ava
     return fills
 
 
+# the skim columns one read of a booking holds at most (besides the bookkeeping columns): with every CROWN shift of a
+# production a booking reads thousands of columns (v8: ~3800 per tau channel), as one frame tens of GB per worker; its
+# fills are then read in batches, each with the nominal columns again and the shifted columns of its own variations
+FILL_COLUMNS = 400
+# the skim rows one read of a booking holds at most: each batch of fills is read in pieces of consecutive skim files
+# (events.iter_events) whose histograms add up; ttbar in mt (v8 2018: 3.1 M rows, ~430 columns per batch) ran out of
+# memory as one frame (arrow table, its pandas copy and the concatenation of the samples)
+FILL_ROWS = 500_000
+
+
+def _fill_exprs(fill: Fill) -> list[str]:
+    return fill.cuts + fill.weights + [e for _, cut, var in fill.targets for e in (cut, var) if e]
+
+
+def fill_batches(fills: list[Fill], limit: int | None = None) -> list[list[Fill]]:
+    """The fills of a booking in their order, in batches whose columns together stay within `limit` (None:
+    FILL_COLUMNS); a fill that alone reads more is a batch of its own."""
+    limit = FILL_COLUMNS if limit is None else limit
+    batches: list[list[Fill]] = []
+    columns: set[str] = set()
+    for f in fills:
+        mine = columns_of(_fill_exprs(f))
+        if not batches or (batches[-1] and len(columns | mine) > limit):
+            batches.append([])
+            columns = set()
+        batches[-1].append(f)
+        columns |= mine
+    return batches
+
+
 def fill_booking(config: RunConfig, analysis: Analysis, channel_name: str, booking: Booking, targets_: list[Target]) -> dict[HistKey, Histogram]:
-    """All histograms of one booking, from one frame of the process's skims."""
+    """All histograms of one booking, from the process's skims read in batches of fills (fill_batches), each in pieces
+    of at most FILL_ROWS rows (events.iter_events) whose histograms add up."""
     unresolved = [t.variable.name for t in targets_ if isinstance(t.variable.edges, EqualData)]
     if unresolved:
         raise ValueError(f"{channel_name}: the equal-data binning of {', '.join(unresolved)} is not resolved (fill through run_hist)")
@@ -139,11 +171,29 @@ def fill_booking(config: RunConfig, analysis: Analysis, channel_name: str, booki
     process = booking.process
     nicks = [s.nick for s in channel.samples_of(process.group)]
     fills = plan_booking(channel, booking, targets_, schema(config.skim_dir, channel_name, nicks))
-    exprs = []
-    for f in fills:
-        exprs += f.cuts + f.weights + [e for _, cut, var in f.targets for e in (cut, var) if e]
-    frame = read_events(config, analysis, channel, nicks, set(SKIM_COLUMNS) | columns_of(exprs))
     lumi_pb = lumi(analysis, channel, process)
+    result: dict[HistKey, Histogram] = {}
+    batches = fill_batches(fills)
+    events, reads = 0, 0
+    for index, batch in enumerate(batches):
+        for frame in iter_events(config, analysis, channel, nicks, set(SKIM_COLUMNS) | columns_of([e for f in batch for e in _fill_exprs(f)]), FILL_ROWS):
+            for key, histogram in _fill_batch(frame, batch, channel_name, process, lumi_pb).items():
+                if key in result:
+                    result[key].add(histogram)
+                else:
+                    result[key] = histogram
+            events += len(frame) if index == 0 else 0
+            reads += 1
+            del frame
+    logger.debug(
+        f"{channel_name}/{process.name}: {len(result)} histograms from {events} events of {len(nicks)} samples "
+        f"({len(fills)} fills in {len(booking.regions)} regions, {len(batches)} batches in {reads} reads), {logs.duration(time.monotonic() - start)}"
+    )
+    return result
+
+
+def _fill_batch(frame, fills: list[Fill], channel_name: str, process: Process, lumi_pb: float) -> dict[HistKey, Histogram]:
+    """The histograms of the fills of one batch from its frame."""
     result: dict[HistKey, Histogram] = {}
     for f in fills:
         # only the columns this fill reads: copying every column of the frame per fill took 70 % of the time of a
@@ -163,10 +213,6 @@ def fill_booking(config: RunConfig, analysis: Analysis, channel_name: str, booki
             if f.variation is None and isinstance(target.variable.edges, ScoreBinning):
                 raw = keep & (w != 0.0)
                 result[dataclasses.replace(key, variable=raw_variable(key.variable))] = Histogram.fill(target.variable.fill_edges, values[raw])
-    logger.debug(
-        f"{channel_name}/{process.name}: {len(result)} histograms from {len(frame)} events of {len(nicks)} samples "
-        f"({len(fills)} fills in {len(booking.regions)} regions), {logs.duration(time.monotonic() - start)}"
-    )
     return result
 
 
